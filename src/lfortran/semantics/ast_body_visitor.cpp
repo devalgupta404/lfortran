@@ -697,7 +697,7 @@ public:
                     tmp_vec.clear();
                 }
             }
-            if((all_blocks_nesting ==0 || pragma_in_block) && !do_in_pragma && !omp_region_body.empty() && !is_omp_pragma) {
+            if (in_omp_region_body() && !is_omp_pragma) {
                 if (tmp && ASR::is_a<ASR::stmt_t>(*tmp)) {
                     ASR::stmt_t* tmp_stmt = ASRUtils::STMT(tmp);
                     omp_region_body.push_back(tmp_stmt);
@@ -735,6 +735,13 @@ public:
                 omp_region_without_end = nullptr;
             }
         }
+    }
+
+    // Whether a statement visited now belongs to the body of the innermost
+    // open OpenMP region, rather than to the statement list being visited
+    bool in_omp_region_body() {
+        return (all_blocks_nesting == 0 || pragma_in_block) && !do_in_pragma
+            && !omp_region_body.empty();
     }
 
     // A call such as `f(3.0)` makes a scalar dummy `real :: f` a dummy
@@ -13789,6 +13796,22 @@ public:
         return clauses;
     }
 
+    static bool is_omp_standalone_directive(const std::string &construct_name) {
+        std::string name = to_lower(construct_name);
+        return name == "barrier" || name == "taskwait";
+    }
+
+    // A stand-alone directive has no body and no end directive, so it opens
+    // no region: like any other statement, it belongs to the open region it
+    // is in, or else to the statement list being visited
+    void add_omp_standalone_directive(ASR::stmt_t* directive) {
+        if (in_omp_region_body()) {
+            omp_region_body.push_back(directive);
+        } else {
+            tmp = (ASR::asr_t*) directive;
+        }
+    }
+
     void visit_Pragma(const AST::Pragma_t &x) {
         if ( !compiler_options.openmp ) {
             return;
@@ -13865,7 +13888,9 @@ public:
                 }
             }
 
-            if(all_blocks_nesting>0) pragma_in_block=true;
+            if (all_blocks_nesting > 0 && !is_omp_standalone_directive(x.m_construct_name)) {
+                pragma_in_block = true;
+            }
             if (to_lower(x.m_construct_name) == "parallel") {
                 pragma_nesting_level_2++;
                 Vec<ASR::omp_clause_t*> clauses;
@@ -13990,20 +14015,18 @@ public:
                 omp_region_body.push_back(ASRUtils::STMT(
                     ASR::make_OMPRegion_t(al, loc, ASR::omp_region_typeType::Critical, clauses.p, clauses.n, body.p, body.n, ASR::exec_targetType::ExecAuto)));
             } else if (to_lower(x.m_construct_name) == "barrier") {
-                // pragma_nesting_level_2++;
                 Vec<ASR::omp_clause_t*> clauses;
                 clauses = get_clauses(x);
                 Vec<ASR::stmt_t*> body;
                 body.reserve(al, 0);
-                omp_region_body.push_back(ASRUtils::STMT(
+                add_omp_standalone_directive(ASRUtils::STMT(
                     ASR::make_OMPRegion_t(al, loc, ASR::omp_region_typeType::Barrier, clauses.p, clauses.n, body.p, body.n, ASR::exec_targetType::ExecAuto)));
             } else if (to_lower(x.m_construct_name) == "taskwait") {
-                // pragma_nesting_level_2++;
                 Vec<ASR::omp_clause_t*> clauses;
                 clauses = get_clauses(x);
                 Vec<ASR::stmt_t*> body;
                 body.reserve(al, 0);
-                omp_region_body.push_back(ASRUtils::STMT(
+                add_omp_standalone_directive(ASRUtils::STMT(
                     ASR::make_OMPRegion_t(al, loc, ASR::omp_region_typeType::Taskwait, clauses.p, clauses.n, body.p, body.n, ASR::exec_targetType::ExecAuto)));
             } else if (to_lower(x.m_construct_name) == "taskloop") {
                 pragma_nesting_level_2++;

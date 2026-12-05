@@ -3992,17 +3992,20 @@ class ParallelRegionVisitor :
             remove_original_statement = true;
         }
 
-        void visit_OMPCritical(const ASR::OMPRegion_t &x) {
-            nested_lowered_body = {};
-            Location loc = x.base.base.loc;
-            ASRUtils::ASRBuilder b(al, loc);
-
-            // A critical construct outside any parallel region is not in an
-            // outlined function, which imports omp_lib, so import it here
+        // A construct outside any parallel region is not in an outlined
+        // function, which imports omp_lib, so import it here
+        void import_omp_lib(const Location &loc) {
             ASR::symbol_t* mod_sym = create_module(loc, "omp_lib");
             LCOMPILERS_ASSERT(mod_sym != nullptr && ASR::is_a<ASR::Module_t>(*mod_sym));
             std::string unsupported_sym_name = import_all(ASR::down_cast<ASR::Module_t>(mod_sym));
             LCOMPILERS_ASSERT(unsupported_sym_name == "");
+        }
+
+        void visit_OMPCritical(const ASR::OMPRegion_t &x) {
+            nested_lowered_body = {};
+            Location loc = x.base.base.loc;
+            ASRUtils::ASRBuilder b(al, loc);
+            import_omp_lib(loc);
 
             // An unnamed critical construct uses the one global lock of the
             // runtime. A named one uses the lock of its name, which the
@@ -4090,6 +4093,8 @@ class ParallelRegionVisitor :
             Location loc = x.base.base.loc;
             ASRUtils::ASRBuilder b(al, loc);
 
+            import_omp_lib(loc);
+
             // Generate gomp_barrier call
             Vec<ASR::call_arg_t> barrier_args;
             barrier_args.reserve(al, 0);
@@ -4097,12 +4102,15 @@ class ParallelRegionVisitor :
                 current_scope->get_symbol("gomp_barrier"), nullptr, barrier_args.p, barrier_args.n, nullptr, false)));
 
             clauses_heirarchial[nesting_lvl].clear();
+            remove_original_statement = true;
         }
 
         void visit_OMPTaskwait(const ASR::OMPRegion_t &x) {
             nested_lowered_body = {};
             Location loc = x.base.base.loc;
             ASRUtils::ASRBuilder b(al, loc);
+
+            import_omp_lib(loc);
 
             // Generate gomp_taskwait call
             Vec<ASR::call_arg_t> taskwait_args;
@@ -4111,6 +4119,7 @@ class ParallelRegionVisitor :
                 current_scope->get_symbol("gomp_taskwait"), nullptr, taskwait_args.p, taskwait_args.n, nullptr, false)));
 
             clauses_heirarchial[nesting_lvl].clear();
+            remove_original_statement = true;
         }
 
         void visit_OMPTaskloop(const ASR::OMPRegion_t &x) {
