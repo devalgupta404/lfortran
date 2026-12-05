@@ -3,7 +3,11 @@
 
 #include <libasr/asr.h>
 
+#include <functional>
+#include <map>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace LCompilers {
 
@@ -27,6 +31,37 @@ Nothing in device code then reaches into an enclosing procedure, so the
 shared pass for nested procedures leaves it alone.
 */
 void gpu_lift_host_association(Allocator &al, ASR::Function_t &kernel);
+
+// What a procedure is given in place of the variables of its host (see
+// gpu_lift_host_association).
+struct LiftedProcedure {
+    // The variables of the kernel the procedure is handed, in the order of
+    // the dummies they become.
+    std::vector<ASR::symbol_t*> passed;
+    // A variable of the kernel to the procedure's own symbol for it.
+    std::map<ASR::symbol_t*, ASR::symbol_t*> own;
+};
+
+/*
+Gives `fn`, a procedure that cannot refer to the variables of its host, what it
+names of them, `variables`, as gpu_lift_host_association describes, and points
+its names of them at its own symbols. Calls of `fn` are not changed.
+*/
+LiftedProcedure lift_host_variables(Allocator &al, ASR::Function_t &fn,
+    const std::set<ASR::symbol_t*> &variables);
+
+// The symbol `caller`, which is not lifted, has for `variable`, or nullptr.
+using LiftedActual = std::function<ASR::symbol_t*(ASR::Function_t *caller,
+    ASR::symbol_t *variable, const Location &loc)>;
+
+/*
+Hands every call in `unit` of a procedure of `lifted` the variables it is
+passed: a caller in `lifted` hands its own symbols for them, another caller
+what `actual` returns. A call for which `actual` returns nullptr is left alone.
+*/
+void extend_lifted_calls(Allocator &al, ASR::TranslationUnit_t &unit,
+    const std::map<ASR::Function_t*, LiftedProcedure> &lifted,
+    const LiftedActual &actual);
 
 /*
 The type of a dummy argument in a procedure signature, which must not name the

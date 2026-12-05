@@ -70,28 +70,21 @@ public:
     }
 };
 
-struct LiftedProcedure {
-    // The variables of the kernel the procedure is handed, in the order of
-    // the dummies they become.
-    std::vector<ASR::symbol_t*> passed;
-    // A variable of the kernel to the procedure's own symbol for it.
-    std::map<ASR::symbol_t*, ASR::symbol_t*> own;
-};
-
-// Hands every call of a lifted procedure, in the kernel and in the
-// procedures, the variables of the kernel the procedure is given, as the
-// caller names them.
+// Hands every call of a lifted procedure the variables it is given, as the
+// caller names them (see extend_lifted_calls).
 class LiftedCallExtender :
         public ASR::BaseWalkVisitor<LiftedCallExtender> {
 public:
     Allocator &al;
     const std::map<ASR::Function_t*, LiftedProcedure> &lifted;
+    const LiftedActual &actual;
     ASR::Function_t *caller = nullptr;
     std::set<const void*> extended;
 
     LiftedCallExtender(Allocator &al_,
-            const std::map<ASR::Function_t*, LiftedProcedure> &lifted_)
-        : al(al_), lifted(lifted_) {}
+            const std::map<ASR::Function_t*, LiftedProcedure> &lifted_,
+            const LiftedActual &actual_)
+        : al(al_), lifted(lifted_), actual(actual_) {}
 
     void visit_Function(const ASR::Function_t &x) {
         ASR::Function_t *saved = caller;
@@ -114,15 +107,18 @@ public:
             extended_args.push_back(al, args[i]);
         }
         for (ASR::symbol_t *v : it->second.passed) {
-            ASR::symbol_t *actual = v;
+            ASR::symbol_t *a;
             if (own != lifted.end()) {
                 auto o = own->second.own.find(v);
                 LCOMPILERS_ASSERT(o != own->second.own.end());
-                actual = o->second;
+                a = o->second;
+            } else {
+                a = actual(caller, v, loc);
+                if (a == nullptr) return;
             }
             ASR::call_arg_t arg;
             arg.loc = loc;
-            arg.m_value = ASRUtils::EXPR(ASR::make_Var_t(al, loc, actual));
+            arg.m_value = ASRUtils::EXPR(ASR::make_Var_t(al, loc, a));
             extended_args.push_back(al, arg);
         }
         args = extended_args.p;
@@ -197,6 +193,65 @@ ASR::ttype_t* gpu_signature_type(Allocator &al, ASR::ttype_t *type) {
         arr->m_memory_space));
 }
 
+LiftedProcedure lift_host_variables(Allocator &al, ASR::Function_t &fn,
+        const std::set<ASR::symbol_t*> &variables) {
+    std::vector<ASR::symbol_t*> ordered(variables.begin(), variables.end());
+    std::sort(ordered.begin(), ordered.end(),
+        [](ASR::symbol_t *a, ASR::symbol_t *b) {
+            return std::string(ASRUtils::symbol_name(a))
+                < std::string(ASRUtils::symbol_name(b));
+        });
+    LiftedProcedure l;
+    for (ASR::symbol_t *v : ordered) {
+        ASR::Variable_t *var = ASR::down_cast<ASR::Variable_t>(v);
+        std::string name = var->m_name;
+        if (fn.m_symtab->get_symbol(name) != nullptr) {
+            name = fn.m_symtab->get_unique_name(name);
+        }
+        ASR::ttype_t *type = ASRUtils::duplicate_type(al, var->m_type);
+        if (is_parameter(v)) {
+            // A named constant is the procedure's own.
+            ASRUtils::ExprStmtDuplicator dup(al);
+            ASR::symbol_t *own = ASR::down_cast<ASR::symbol_t>(
+                ASRUtils::make_Variable_t_util(al, v->base.loc,
+                    fn.m_symtab, s2c(al, name), nullptr, 0,
+                    ASR::intentType::Local,
+                    var->m_symbolic_value
+                        ? dup.duplicate_expr(var->m_symbolic_value)
+                        : nullptr,
+                    var->m_value ? dup.duplicate_expr(var->m_value)
+                        : nullptr,
+                    ASR::storage_typeType::Parameter, type,
+                    var->m_type_declaration, var->m_abi, var->m_access,
+                    ASR::presenceType::Required, false));
+            fn.m_symtab->add_symbol(name, own);
+            l.own[v] = own;
+        } else {
+            // A dummy of the kernel's host, such as an `intent(in)` one
+            // of a procedure the kernel calls, keeps its intent.
+            ASR::intentType intent =
+                var->m_intent == ASR::intentType::In
+                    ? ASR::intentType::In : ASR::intentType::InOut;
+            ASR::symbol_t *own = gpu_new_variable(al, v->base.loc,
+                fn.m_symtab, name, type, intent,
+                var->m_type_declaration);
+            append_dummy(al, fn, own, var->m_type);
+            l.passed.push_back(v);
+            l.own[v] = own;
+        }
+    }
+    HostNameRetargeter retarget(l.own);
+    retarget.visit_Function(fn);
+    return l;
+}
+
+void extend_lifted_calls(Allocator &al, ASR::TranslationUnit_t &unit,
+        const std::map<ASR::Function_t*, LiftedProcedure> &lifted,
+        const LiftedActual &actual) {
+    LiftedCallExtender extender(al, lifted, actual);
+    extender.visit_TranslationUnit(unit);
+}
+
 namespace {
 
 // Lifts what the procedures `kernel` contains name of `kernel`.
@@ -246,60 +301,17 @@ void lift_into_contained(Allocator &al, ASR::Function_t &kernel) {
     std::map<ASR::Function_t*, LiftedProcedure> lifted;
     for (ASR::Function_t *fn : procedures) {
         if (needs[fn].empty()) continue;
-        std::vector<ASR::symbol_t*> ordered(needs[fn].begin(),
-            needs[fn].end());
-        std::sort(ordered.begin(), ordered.end(),
-            [](ASR::symbol_t *a, ASR::symbol_t *b) {
-                return std::string(ASRUtils::symbol_name(a))
-                    < std::string(ASRUtils::symbol_name(b));
-            });
-        LiftedProcedure &l = lifted[fn];
-        for (ASR::symbol_t *v : ordered) {
-            ASR::Variable_t *var = ASR::down_cast<ASR::Variable_t>(v);
-            std::string name = var->m_name;
-            if (fn->m_symtab->get_symbol(name) != nullptr) {
-                name = fn->m_symtab->get_unique_name(name);
-            }
-            ASR::ttype_t *type = ASRUtils::duplicate_type(al, var->m_type);
-            if (is_parameter(v)) {
-                // A named constant is the procedure's own.
-                ASRUtils::ExprStmtDuplicator dup(al);
-                ASR::symbol_t *own = ASR::down_cast<ASR::symbol_t>(
-                    ASRUtils::make_Variable_t_util(al, v->base.loc,
-                        fn->m_symtab, s2c(al, name), nullptr, 0,
-                        ASR::intentType::Local,
-                        var->m_symbolic_value
-                            ? dup.duplicate_expr(var->m_symbolic_value)
-                            : nullptr,
-                        var->m_value ? dup.duplicate_expr(var->m_value)
-                            : nullptr,
-                        ASR::storage_typeType::Parameter, type,
-                        var->m_type_declaration, var->m_abi, var->m_access,
-                        ASR::presenceType::Required, false));
-                fn->m_symtab->add_symbol(name, own);
-                l.own[v] = own;
-            } else {
-                // A dummy of the kernel's host, such as an `intent(in)` one
-                // of a procedure the kernel calls, keeps its intent.
-                ASR::intentType intent =
-                    var->m_intent == ASR::intentType::In
-                        ? ASR::intentType::In : ASR::intentType::InOut;
-                ASR::symbol_t *own = gpu_new_variable(al, v->base.loc,
-                    fn->m_symtab, name, type, intent,
-                    var->m_type_declaration);
-                append_dummy(al, *fn, own, var->m_type);
-                l.passed.push_back(v);
-                l.own[v] = own;
-            }
-        }
+        lifted[fn] = lift_host_variables(al, *fn, needs[fn]);
     }
     if (lifted.empty()) return;
 
-    for (auto &item : lifted) {
-        HostNameRetargeter retarget(item.second.own);
-        retarget.visit_Function(*item.first);
-    }
-    LiftedCallExtender extender(al, lifted);
+    // A caller that is not lifted names the variables of the kernel
+    // themselves.
+    LiftedActual kernel_variable = [](ASR::Function_t*, ASR::symbol_t *v,
+            const Location&) {
+        return v;
+    };
+    LiftedCallExtender extender(al, lifted, kernel_variable);
     extender.visit_Function(kernel);
 }
 
