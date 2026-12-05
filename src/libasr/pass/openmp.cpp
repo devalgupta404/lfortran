@@ -1478,6 +1478,16 @@ class ParallelRegionVisitor :
             return interface_function;
         }
 
+        // The procedures `scope` contains refer to its replaced arrays by host
+        // association.
+        void replace_arrays_in_internal_procedures(ArrayVisitor &v, SymbolTable* scope) {
+            for (auto &item : scope->get_scope()) {
+                if (ASR::is_a<ASR::Function_t>(*item.second)) {
+                    v.visit_symbol(*item.second);
+                }
+            }
+        }
+
         /*
             This function is invoked only if array variables are used in OMP DoConcurrent
             It does the following:
@@ -1558,6 +1568,7 @@ class ParallelRegionVisitor :
                         }
                     }
                     v.visit_ttype(*func->m_function_signature);
+                    replace_arrays_in_internal_procedures(v, func->m_symtab);
 
                     // only dummy arguments have a counterpart at the call sites
                     std::vector<int> array_variables_indices;
@@ -1654,6 +1665,7 @@ class ParallelRegionVisitor :
                         apcv.visit_stmt(*prog->m_body[i]);
                         v.visit_stmt(*prog->m_body[i]);
                     }
+                    replace_arrays_in_internal_procedures(v, prog->m_symtab);
                 }
             } else {
                 LCOMPILERS_ASSERT(false);
