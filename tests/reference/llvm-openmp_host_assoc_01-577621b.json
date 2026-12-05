@@ -1,0 +1,13 @@
+{
+    "basename": "llvm-openmp_host_assoc_01-577621b",
+    "cmd": "lfortran --no-color --show-llvm {infile} -o {outfile}",
+    "infile": "tests/errors/openmp_host_assoc_01.f90",
+    "infile_hash": "64135c2157a9362f6ecf25131be228665e9bc12e256a3d245105d999",
+    "outfile": null,
+    "outfile_hash": null,
+    "stdout": null,
+    "stdout_hash": null,
+    "stderr": "llvm-openmp_host_assoc_01-577621b.stderr",
+    "stderr_hash": "d77b4fa0552ca4e567b9e3eb95e9bf01a4ce010e7a20c67ed83db8e0",
+    "returncode": 1
+}

@@ -9,6 +9,7 @@
 #include <libasr/pass/symbol_expr_substitution.h>
 #include <libasr/pass/replace_openmp.h>
 #include <libasr/pass/function_result_scope.h>
+#include <libasr/pass/gpu_offload_host_association.h>
 
 #include <algorithm>
 
@@ -364,6 +365,8 @@ class ReductionVariableVisitor: public ASR::CallReplacerOnExpressionsVisitor<Red
 struct OpenMPOutlineState {
     diag::Diagnostics &diagnostics;
     std::map<ASR::Function_t*, ASR::symbol_t*> procedure_copies;
+    // The copies of internal procedures, given their host variables
+    std::map<ASR::Function_t*, LiftedProcedure> lifted;
     bool failed = false;
 
     OpenMPOutlineState(diag::Diagnostics &diagnostics_) :
@@ -474,6 +477,98 @@ static ASR::symbol_t* resolve_symbol_within(SymbolTable* scope,
         }
     }
     return nullptr;
+}
+
+// A procedure contained in a program or in another procedure.
+static bool is_internal_procedure(ASR::symbol_t* proc) {
+    if (!ASR::is_a<ASR::Function_t>(*proc)) {
+        return false;
+    }
+    ASR::symbol_t* owner = ASRUtils::get_asr_owner(proc);
+    return owner != nullptr && (ASR::is_a<ASR::Program_t>(*owner)
+        || ASR::is_a<ASR::Function_t>(*owner));
+}
+
+// The variables of the hosts of a procedure (the program and procedures that
+// contain it) that an ASR subtree names, and the internal procedures it calls.
+class HostVariableReferences : public ASR::BaseWalkVisitor<HostVariableReferences> {
+    private:
+        SymbolTable* procedure_scope;
+
+        bool is_host_scope(SymbolTable* scope) {
+            for (SymbolTable* s = procedure_scope->parent; s != nullptr; s = s->parent) {
+                if (s == scope) {
+                    return s->asr_owner != nullptr && ASR::is_a<ASR::symbol_t>(*s->asr_owner)
+                        && is_internal_procedure_host(ASR::down_cast<ASR::symbol_t>(s->asr_owner));
+                }
+            }
+            return false;
+        }
+
+        static bool is_internal_procedure_host(ASR::symbol_t* owner) {
+            return ASR::is_a<ASR::Program_t>(*owner) || ASR::is_a<ASR::Function_t>(*owner);
+        }
+
+    public:
+        std::set<ASR::symbol_t*> variables;
+        std::set<ASR::Function_t*> callees;
+
+        HostVariableReferences(SymbolTable* procedure_scope_) :
+            procedure_scope(procedure_scope_) {}
+
+        void visit_Var(const ASR::Var_t &x) {
+            if (ASR::is_a<ASR::Variable_t>(*x.m_v)
+                    && is_host_scope(ASRUtils::symbol_parent_symtab(x.m_v))) {
+                variables.insert(x.m_v);
+            }
+        }
+
+        void called(ASR::symbol_t* name) {
+            ASR::symbol_t* s = ASRUtils::symbol_get_past_external(name);
+            if (s != nullptr && is_internal_procedure(s)) {
+                callees.insert(ASR::down_cast<ASR::Function_t>(s));
+            }
+        }
+
+        void visit_FunctionCall(const ASR::FunctionCall_t &x) {
+            called(x.m_name);
+            ASR::BaseWalkVisitor<HostVariableReferences>::visit_FunctionCall(x);
+        }
+
+        void visit_SubroutineCall(const ASR::SubroutineCall_t &x) {
+            called(x.m_name);
+            ASR::BaseWalkVisitor<HostVariableReferences>::visit_SubroutineCall(x);
+        }
+};
+
+// The host variables `fn` names, with those of the internal procedures it
+// calls and those the types of these variables name. A copy of `fn` outside
+// of its host is handed them.
+static std::set<ASR::symbol_t*> host_variables(ASR::Function_t* fn) {
+    HostVariableReferences refs(fn->m_symtab);
+    std::set<ASR::Function_t*> visited;
+    std::vector<ASR::Function_t*> pending = {fn};
+    while (!pending.empty()) {
+        ASR::Function_t* f = pending.back();
+        pending.pop_back();
+        if (!visited.insert(f).second) {
+            continue;
+        }
+        refs.visit_Function(*f);
+        for (ASR::Function_t* callee : refs.callees) {
+            if (!visited.count(callee)) {
+                pending.push_back(callee);
+            }
+        }
+    }
+    for (size_t n = 0; n != refs.variables.size();) {
+        n = refs.variables.size();
+        std::set<ASR::symbol_t*> variables = refs.variables;
+        for (ASR::symbol_t* v : variables) {
+            refs.visit_ttype(*ASR::down_cast<ASR::Variable_t>(v)->m_type);
+        }
+    }
+    return refs.variables;
 }
 
 class ReplaceExpression: public ASR::BaseExprReplacer<ReplaceExpression> {
@@ -717,6 +812,12 @@ static ASR::symbol_t* import_procedure_implementation(Allocator &al,
             // the procedure again.
             copy = moved;
             ASR::Function_t* moved_fn = ASR::down_cast<ASR::Function_t>(moved);
+            // The copy cannot refer to the variables of the host. A host
+            // variable it names, or that the internal procedures it calls
+            // name, refers to the variable of the host instance that called
+            // it, so it becomes a dummy argument of the copy, which every call
+            // hands that variable (see pass_replace_openmp).
+            copies.lifted[moved_fn] = lift_host_variables(al, *moved_fn, host_variables(fn));
             for (auto &item : moved_fn->m_symtab->get_scope()) {
                 if (!ASR::is_a<ASR::Variable_t>(*item.second)) {
                     continue;
@@ -814,6 +915,14 @@ class InvolvedSymbolsCollector:
         }
         // Variables listed in a private or firstprivate clause
         std::set<std::string> private_clause_vars;
+        /*  Host variables of the internal procedures the region calls, the
+            variables the region names itself, and those of them that a loop
+            bound or a loop index names
+        */
+        std::map<std::string, std::set<ASR::symbol_t*>> host_associated_vars;
+        std::set<std::string> region_vars;
+        std::set<std::string> loop_bound_vars;
+        std::set<std::string> loop_index_vars;
         // Named constants used in the region. They are not data passed to
         // the region; its procedure declares them with their values.
         std::map<std::string, ASR::symbol_t*> named_constants;
@@ -856,6 +965,8 @@ class InvolvedSymbolsCollector:
         // Record one variable of a loop bound. Parameters are named constants.
         // Anything else is private, including when the body already recorded it
         // as shared: a shared scalar is outlined as a pointer and is not lowered.
+        // A host variable of a procedure the region calls stays shared (see
+        // visit_internal_procedure_call).
         // A derived-type variable is not recorded here: as in the body, it is
         // shared, so that the body can write to its other components.
         void record_loop_bound_var(const ASR::Var_t &x) {
@@ -866,6 +977,7 @@ class InvolvedSymbolsCollector:
                 return;
             }
             std::string key = to_lower(ASRUtils::symbol_name(x.m_v));
+            loop_bound_vars.insert(key);
             if (symbols.find(key) == symbols.end()) {
                 ASR::ttype_t* type = ASRUtils::symbol_type(x.m_v);
                 if (ASR::is_a<ASR::FunctionType_t>(*type)) {
@@ -874,13 +986,19 @@ class InvolvedSymbolsCollector:
                 symbols[key].first = type;
                 symbols[key].second = ASRUtils::EXPR(ASR::make_Var_t(al, x.base.base.loc, x.m_v));
             }
-            variable_accessibility[ASRUtils::symbol_name(x.m_v)] = ASR::omp_clauseType::OMPPrivate;
+            variable_accessibility[ASRUtils::symbol_name(x.m_v)] = shares_loop_bound(key)
+                ? ASR::omp_clauseType::OMPShared : ASR::omp_clauseType::OMPPrivate;
+        }
+
+        bool shares_loop_bound(const std::string &key) {
+            return host_associated_vars.count(key) && !loop_index_vars.count(key);
         }
 
         void visit_Var(const ASR::Var_t &x) {
             if (is_block_local(x.m_v)) {
                 return;
             }
+            region_vars.insert(to_lower(ASRUtils::symbol_name(x.m_v)));
             if (in_loop_bound && !is_struct_variable(x.m_v)) {
                 record_loop_bound_var(x);
                 return;
@@ -923,13 +1041,45 @@ class InvolvedSymbolsCollector:
             }
         }
 
+        /*  A host variable that an internal procedure called in the region
+            names is the variable of the host, whatever the clauses of the
+            region say (they apply to the names in the region only): the region
+            shares it, to hand it to the procedure (see lift_host_variables).
+        */
+        template <typename T>
+        void visit_internal_procedure_call(const T &x) {
+            ASR::symbol_t* callee = ASRUtils::symbol_get_past_external(x.m_name);
+            if (!is_internal_procedure(callee)) {
+                return;
+            }
+            for (ASR::symbol_t* v : host_variables(ASR::down_cast<ASR::Function_t>(callee))) {
+                if (ASR::down_cast<ASR::Variable_t>(v)->m_storage
+                        == ASR::storage_typeType::Parameter) {
+                    continue;
+                }
+                std::string key = to_lower(ASRUtils::symbol_name(v));
+                host_associated_vars[key].insert(v);
+                if (symbols.find(key) != symbols.end()) {
+                    if (loop_bound_vars.count(key) && shares_loop_bound(key)) {
+                        variable_accessibility[ASRUtils::symbol_name(v)] = ASR::omp_clauseType::OMPShared;
+                    }
+                    continue;
+                }
+                symbols[key].first = ASRUtils::symbol_type(v);
+                symbols[key].second = ASRUtils::EXPR(ASR::make_Var_t(al, x.base.base.loc, v));
+                variable_accessibility[ASRUtils::symbol_name(v)] = ASR::omp_clauseType::OMPShared;
+            }
+        }
+
         void visit_SubroutineCall(const ASR::SubroutineCall_t &x) {
             visit_procedure_variable_call(x);
+            visit_internal_procedure_call(x);
             ASR::BaseWalkVisitor<InvolvedSymbolsCollector>::visit_SubroutineCall(x);
         }
 
         void visit_FunctionCall(const ASR::FunctionCall_t &x) {
             visit_procedure_variable_call(x);
+            visit_internal_procedure_call(x);
             ASR::BaseWalkVisitor<InvolvedSymbolsCollector>::visit_FunctionCall(x);
         }
 
@@ -938,6 +1088,8 @@ class InvolvedSymbolsCollector:
             if (ASR::is_a<ASR::Var_t>(*x.m_v) &&
                     !is_block_local(ASR::down_cast<ASR::Var_t>(x.m_v)->m_v)) {
                 var = ASR::down_cast<ASR::Var_t>(x.m_v);
+                region_vars.insert(to_lower(ASRUtils::symbol_name(var->m_v)));
+                loop_index_vars.insert(to_lower(ASRUtils::symbol_name(var->m_v)));
                 if(symbols.find(to_lower(ASRUtils::symbol_name(var->m_v))) != symbols.end()) {
                     // Make the bool false in that pair
                     auto it = symbols.find((to_lower(ASRUtils::symbol_name(var->m_v))));
@@ -1105,6 +1257,10 @@ class ParallelRegionVisitor :
 
         bool failed() const {
             return program_procedure_copies.failed;
+        }
+
+        OpenMPOutlineState& outline_state() {
+            return program_procedure_copies;
         }
 
         void visit_stmt(const ASR::stmt_t &x) {
@@ -2085,13 +2241,57 @@ class ParallelRegionVisitor :
                 && ASRUtils::extract_physical_type(type) == ASR::array_physical_typeType::DescriptorArray;
         }
 
+        /*  A host variable of an internal procedure the region calls is shared
+            (see InvolvedSymbolsCollector::visit_internal_procedure_call). The
+            region passes it under its name, so the name must denote it where
+            the region is: another entity of that name declared there hides it.
+            The region cannot also give it a private copy under the same name,
+            unless it is an intent(in) dummy argument, which the procedure only
+            reads.
+        */
+        bool share_host_variables(InvolvedSymbolsCollector* c, const Location& loc) {
+            for (auto &item : c->host_associated_vars) {
+                const std::string &name = item.first;
+                for (ASR::symbol_t* v : item.second) {
+                    ASR::symbol_t* visible = current_scope->resolve_symbol(name);
+                    if (visible == nullptr || ASRUtils::symbol_get_past_external(visible) != v) {
+                        program_procedure_copies.failed = true;
+                        program_procedure_copies.diagnostics.message_label("variable '" + name
+                            + "' used by a procedure called in an openmp region is hidden there by another entity named '"
+                            + name + "', which is not supported yet",
+                            {loc}, "openmp region", diag::Level::Error, diag::Stage::ASRPass);
+                        return false;
+                    }
+                }
+                if (c->region_vars.count(name) == 0) {
+                    c->variable_accessibility[name] = ASR::omp_clauseType::OMPShared;
+                    continue;
+                }
+                ASR::Var_t* var = ASR::down_cast<ASR::Var_t>(c->symbols[name].second);
+                if (c->variable_accessibility[name] == ASR::omp_clauseType::OMPShared
+                        || ASR::down_cast<ASR::Variable_t>(ASRUtils::symbol_get_past_external(
+                            var->m_v))->m_intent == ASR::intentType::In) {
+                    continue;
+                }
+                program_procedure_copies.failed = true;
+                program_procedure_copies.diagnostics.message_label("variable '" + name
+                    + "' is private in an openmp region and used by a procedure called there, which is not supported yet",
+                    {loc}, "openmp region", diag::Level::Error, diag::Stage::ASRPass);
+                return false;
+            }
+            return true;
+        }
+
         /*
             share_descriptors: the region runs before the enclosing procedure continues, so
             a pointer member that refers to the enclosing procedure's descriptor stays valid.
             A deferred task can run later; its data is copied, so it gets address and bounds.
         */
         std::pair<std::string, ASR::symbol_t*> create_thread_data_module_omp(InvolvedSymbolsCollector* c, const Location& loc, std::string data_struct_name = "thread_data", bool share_descriptors = true) {
-            
+            if (!share_host_variables(c, loc)) {
+                return {"", nullptr};
+            }
+
             SymbolTable* current_scope_copy = current_scope;
             while (current_scope->parent != nullptr) {
                 current_scope = current_scope->parent;
@@ -4775,6 +4975,24 @@ void pass_replace_openmp(Allocator &al, ASR::TranslationUnit_t &unit,
         // runtime, and their names are unique only within it.
         PassUtils::make_new_tu_functions_private(unit, [&]() {
             v.visit_TranslationUnit(unit);
+        });
+        if (v.failed()) return;
+        // The calls of the copies of internal procedures hand them their host
+        // variables. The procedure of a region declares each variable passed
+        // to the region under its name (see share_host_variables).
+        OpenMPOutlineState &copies = v.outline_state();
+        extend_lifted_calls(al, unit, copies.lifted, [&](ASR::Function_t* caller,
+                ASR::symbol_t* var, const Location &loc) -> ASR::symbol_t* {
+            std::string name = ASRUtils::symbol_name(var);
+            ASR::symbol_t* actual = caller != nullptr
+                ? caller->m_symtab->get_symbol(name) : nullptr;
+            if (actual == nullptr) {
+                copies.failed = true;
+                copies.diagnostics.message_label("host variable '" + name
+                    + "' of a procedure called in an openmp region is not available there, which is not supported yet",
+                    {loc}, "procedure called here", diag::Level::Error, diag::Stage::ASRPass);
+            }
+            return actual;
         });
         if (v.failed()) return;
         RepointCallArguments r(al);

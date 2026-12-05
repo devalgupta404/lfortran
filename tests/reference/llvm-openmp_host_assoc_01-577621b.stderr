@@ -1,0 +1,5 @@
+ASR pass error: variable 'n' used by a procedure called in an openmp region is hidden there by another entity named 'n', which is not supported yet
+  --> tests/errors/openmp_host_assoc_01.f90:14:5
+   |
+14 |     !$omp parallel do
+   |     ^^^^^^^^^^^^^^^^^ openmp region
